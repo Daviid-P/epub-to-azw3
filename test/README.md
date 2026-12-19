@@ -107,7 +107,7 @@ Timings vary with CPU, disk, WSL2 interop overhead and process startup (especial
 
 - **AZW3 (ours vs Calibre)**: directly comparable KF8/AZW3 outputs.
 - **MOBI (KindleGen 2.9)**: joint legacy MOBI7 + KF8 container, with source record by default; not AZW3, so size is not comparable.
-- **KPF (Kindle Previewer CLI 4.0.6)**: Amazon Enhanced Typesetting/preview package (or MOBI fallback), not AZW3; use for preview/validation, not size comparison.
+- **KPF (Kindle Previewer CLI 4.0.6)**: Amazon Enhanced Typesetting/preview package (or MOBI fallback), not AZW3; use for preview/validation, not size comparison. **KPF is not readable on a Kindle device** — do not sideload it to the Kindle; it is for Kindle Previewer/desktop tooling. Use AZW3 or MOBI for real-device testing.
 
 Positive percentage = ours is faster and/or produces a smaller file: `(competitor - ours) / competitor × 100`. Negative means ours loses.
 

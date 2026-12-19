@@ -121,6 +121,8 @@ Positive gain = ours is faster / smaller. Formula: `(competitor - ours) / compet
 
 KindleGen 2.9 outputs a joint legacy MOBI7 + KF8 `.mobi` (with source record by default), and Kindle Previewer CLI `--convert` outputs KPF (or MOBI), not AZW3. These rows are only a scale reference and should not be compared as equivalent formats.
 
+**KPF is not a Kindle device format** — it is an Amazon Enhanced Typesetting/preview package for Kindle Previewer, so it will not appear as a book when copied to a Kindle. For real-device reading/sideloading use AZW3 or MOBI.
+
 | Book | KindleGen 2.9 (MOBI) | Ours time gain* | Ours size gain* | Kindle Previewer 4.0.6 (KPF) | Ours time gain* | Ours size gain* |
 |---|---:|---:|---:|---:|---:|---:|
 | `small.epub` | 164.1 KB / 1.75 s | +89.9% | +64.7% | 143.5 KB / 30.62 s | +99.4% | +59.7% |
