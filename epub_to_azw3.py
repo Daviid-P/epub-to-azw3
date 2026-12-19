@@ -13,13 +13,13 @@ Import usage:
 
 This is a Python port/adaptation of the KF8 writer design from
 https://github.com/leotaku/mobi (MIT), with EPUB parsing and fixes for
-skeleton/chunk geometry, trailing byte sequences, grouped TOC, internal links
-and Kindle compatibility.
+skeleton/chunk geometry, trailing byte sequences, TOC hierarchy preservation,
+internal links and Kindle compatibility.
 """
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __all__ = ["convert_epub_to_azw3", "main", "__version__"]
 
 import argparse
@@ -344,6 +344,10 @@ class TocEntry:
     label: str
     chapter_index: int
     depth: int = 0
+    parent: Optional[int] = None
+    first_child: Optional[int] = None
+    last_child: Optional[int] = None
+    last_chapter_index: Optional[int] = None
 
 
 @dataclass
@@ -540,43 +544,54 @@ def get_chapter_title_path(path: str) -> str:
     return posixpath.splitext(posixpath.basename(path))[0]
 
 
-def parse_ncx(book: EpubBook, ncx_path: str) -> list[tuple[str, str, str]]:
+def parse_ncx(book: EpubBook, ncx_path: str) -> list[dict]:
+    """Return NCX entries in document order with their nesting depth."""
     raw = book.read_bytes(ncx_path)
     root = ET.fromstring(raw)
-    entries: list[tuple[str, str, str]] = []
-    # map id -> label text for resolve
-    def walk(el: ET.Element) -> None:
-        children = list(el)
+    entries: list[dict] = []
+
+    def walk(np: ET.Element, depth: int) -> None:
         label = ""
         src = ""
-        for child in children:
+        for child in list(np):
             tag = local_name(child.tag)
             if tag == "navLabel":
-                label = " ".join("".join(x.itertext()) for x in child.iter() if local_name(x.tag) == "text").strip()
+                label = " ".join(
+                    "".join(x.itertext()) for x in child.iter() if local_name(x.tag) == "text"
+                ).strip()
                 label = re.sub(r"\s+", " ", label)
             elif tag == "content":
                 src = child.attrib.get("src", "")
-        if src:
-            path_part, _, frag = src.partition("#")
-            target = resolve_href(ncx_path, path_part) if path_part else ncx_path
-            entries.append((label, target, frag))
-        for child in children:
+        path_part, _, frag = src.partition("#")
+        target = resolve_href(ncx_path, path_part) if path_part else ncx_path
+        if label or src:
+            entries.append(
+                {"label": label, "target": target if src else "", "frag": frag, "depth": depth}
+            )
+        for child in list(np):
             if local_name(child.tag) == "navPoint":
-                walk(child)
-    for child in list(root):
-        if local_name(child.tag) == "navPoint":
-            walk(child)
+                walk(child, depth + 1)
+
+    nav_map = None
+    for el in root.iter():
+        if local_name(el.tag) == "navMap":
+            nav_map = el
+            break
+    if nav_map is not None:
+        for child in list(nav_map):
+            if local_name(child.tag) == "navPoint":
+                walk(child, 0)
     return entries
 
 
-def parse_nav(book: EpubBook, nav_path: str) -> list[tuple[str, str, str]]:
+def parse_nav(book: EpubBook, nav_path: str) -> list[dict]:
+    """Return EPUB3 nav TOC entries in document order with their nesting depth."""
     raw = book.read_bytes(nav_path)
     root = ET.fromstring(raw)
-    entries: list[tuple[str, str, str]] = []
+    entries: list[dict] = []
     target_nav = None
     for el in root.iter():
         if local_name(el.tag).lower() == "nav":
-            # EPUB3 nav: epub:type attr becomes type after stripping? inspect raw attrs
             typ = ""
             for k, v in el.attrib.items():
                 if local_name(k).lower() == "type":
@@ -588,28 +603,57 @@ def parse_nav(book: EpubBook, nav_path: str) -> list[tuple[str, str, str]]:
                 target_nav = el
     if target_nav is None:
         return entries
-    for a in target_nav.iter():
-        if local_name(a.tag).lower() != "a":
-            continue
+
+    def add_link(a: ET.Element, depth: int) -> None:
         href = a.attrib.get("href", "")
         if not href:
-            continue
+            return
         label = re.sub(r"\s+", " ", "".join(a.itertext())).strip()
         path_part, _, frag = href.partition("#")
         target = resolve_href(nav_path, path_part) if path_part else nav_path
-        entries.append((label, target, frag))
+        entries.append({"label": label, "target": target, "frag": frag, "depth": depth})
+
+    def walk_ol(ol: ET.Element, depth: int) -> None:
+        for li in list(ol):
+            if local_name(li.tag).lower() != "li":
+                continue
+            link = None
+            label = ""
+            for child in list(li):
+                tag = local_name(child.tag).lower()
+                if tag == "a" and link is None:
+                    link = child
+                elif tag == "span" and not label:
+                    label = re.sub(r"\s+", " ", "".join(child.itertext())).strip()
+            if link is not None:
+                add_link(link, depth)
+            elif label:
+                entries.append({"label": label, "target": "", "frag": "", "depth": depth})
+            for child in list(li):
+                if local_name(child.tag).lower() == "ol":
+                    walk_ol(child, depth + 1)
+
+    walked = False
+    for child in list(target_nav):
+        if local_name(child.tag).lower() == "ol":
+            walk_ol(child, 0)
+            walked = True
+    if not walked:
+        # Fallback for non-standard nav documents: flatten anchor list.
+        for a in target_nav.iter():
+            if local_name(a.tag).lower() == "a":
+                add_link(a, 0)
     return entries
 
 
 def extract_toc(book: EpubBook, chapter_by_path: dict[str, int]) -> list[TocEntry]:
-    raw_entries: list[tuple[str, str, str]] = []
+    raw_entries: list[dict] = []
     ncx_id = book.toc_id
     if not ncx_id:
         for iid, item in book.manifest.items():
             if "ncx" in item.media_type.lower() or item.media_type == "application/x-dtbncx+xml":
                 ncx_id = iid
                 break
-    ncx_path = None
     if ncx_id and ncx_id in book.manifest:
         ncx_path = resolve_href(book.opf_path, book.manifest[ncx_id].href)
         try:
@@ -629,14 +673,140 @@ def extract_toc(book: EpubBook, chapter_by_path: dict[str, int]) -> list[TocEntr
             except Exception:
                 raw_entries = []
 
+    if not raw_entries:
+        return [
+            TocEntry(label=f"Chapter {idx + 1}", chapter_index=idx, last_chapter_index=idx)
+            for idx in range(len(chapter_by_path))
+        ]
+
+    # Build the TOC tree from the document-order entries and nesting depths.
+    nodes: list[dict] = []
+    stack: list[tuple[int, int]] = []
+    for raw in raw_entries:
+        depth = int(raw.get("depth", 0))
+        while stack and stack[-1][1] >= depth:
+            stack.pop()
+        parent = stack[-1][0] if stack else None
+        ch_idx = chapter_by_path.get(raw.get("target", ""))
+        nid = len(nodes)
+        nodes.append(
+            {
+                "label": raw.get("label", ""),
+                "chapter_index": ch_idx,
+                "depth": depth,
+                "parent": parent,
+                "children": [],
+            }
+        )
+        if parent is not None:
+            nodes[parent]["children"].append(nid)
+        stack.append((nid, depth))
+    roots = [i for i, n in enumerate(nodes) if n["parent"] is None]
+
+    def prepare(nid: int) -> Optional[tuple[int, int]]:
+        node = nodes[nid]
+        first_ch = node["chapter_index"]
+        last_ch = node["chapter_index"]
+        kept: list[int] = []
+        for cid in node["children"]:
+            info = prepare(cid)
+            if info is None:
+                continue
+            kept.append(cid)
+            if first_ch is None:
+                first_ch = info[0]
+            last_ch = info[1]
+        node["children"] = kept
+        if first_ch is None:
+            return None
+        node["first_chapter"] = first_ch
+        node["last_chapter"] = last_ch
+        return first_ch, last_ch
+
+    kept_roots = [rid for rid in roots if prepare(rid) is not None]
+    if not kept_roots:
+        return [
+            TocEntry(label=f"Chapter {idx + 1}", chapter_index=idx, last_chapter_index=idx)
+            for idx in range(len(chapter_by_path))
+        ]
+
+    # Level-order (breadth-first) keeps each parent's children contiguous in
+    # the KF8 NCX table while preserving sibling order.
+    order: list[int] = []
+    queue = list(kept_roots)
+    while queue:
+        nid = queue.pop(0)
+        order.append(nid)
+        queue.extend(nodes[nid]["children"])
+    index_map = {nid: i for i, nid in enumerate(order)}
+
     toc: list[TocEntry] = []
-    for label, target, frag in raw_entries:
-        if target in chapter_by_path:
-            toc.append(TocEntry(label=label or f"Chapter {len(toc) + 1}", chapter_index=chapter_by_path[target]))
-    if not toc:
-        for idx in range(len(chapter_by_path)):
-            toc.append(TocEntry(label=f"Chapter {idx + 1}", chapter_index=idx))
+    for nid in order:
+        node = nodes[nid]
+        kids = [index_map[c] for c in node["children"] if c in index_map]
+        parent_idx = index_map.get(node["parent"]) if node["parent"] is not None else None
+        first_ch = node["first_chapter"]
+        toc.append(
+            TocEntry(
+                label=node["label"] or f"Chapter {first_ch + 1}",
+                chapter_index=first_ch,
+                depth=node["depth"],
+                parent=parent_idx,
+                first_child=kids[0] if kids else None,
+                last_child=kids[-1] if kids else None,
+                last_chapter_index=node["last_chapter"],
+            )
+        )
     return toc
+
+
+def group_toc_entries(entries: list[TocEntry], group_size: int) -> list[TocEntry]:
+    """Optionally wrap leaf TOC entries into groups of N entries."""
+    if group_size <= 0 or not entries:
+        return entries
+    leaves = [
+        te for te in entries if te.first_child is None and te.chapter_index is not None
+    ]
+    if not leaves:
+        leaves = [te for te in entries if te.chapter_index is not None]
+    if not leaves:
+        return entries
+    num_groups = (len(leaves) + group_size - 1) // group_size
+    grouped: list[TocEntry] = []
+    for g in range(num_groups):
+        s = g * group_size
+        e = min(s + group_size, len(leaves))
+        first = leaves[s]
+        last = leaves[e - 1]
+        grouped.append(
+            TocEntry(
+                label=f"{s + 1} - {e}",
+                chapter_index=first.chapter_index,
+                depth=0,
+                first_child=num_groups + s,
+                last_child=num_groups + e - 1,
+                last_chapter_index=(
+                    last.last_chapter_index
+                    if last.last_chapter_index is not None
+                    else last.chapter_index
+                ),
+            )
+        )
+    for i, leaf in enumerate(leaves):
+        grouped.append(
+            TocEntry(
+                label=leaf.label,
+                chapter_index=leaf.chapter_index,
+                depth=1,
+                parent=i // group_size,
+                last_chapter_index=(
+                    leaf.last_chapter_index
+                    if leaf.last_chapter_index is not None
+                    else leaf.chapter_index
+                ),
+            )
+        )
+    return grouped
 
 
 # ---------------------------------------------------------------------------
@@ -1202,6 +1372,7 @@ def convert_epub_to_azw3(
     epub_path: Path | str,
     out_path: Path | str,
     max_chapters: Optional[int] = None,
+    toc_group_size: Optional[int] = None,
 ) -> dict:
     """Convert an EPUB file to an AZW3 (KF8) file.
 
@@ -1210,6 +1381,9 @@ def convert_epub_to_azw3(
         out_path: Output AZW3 path. Parent directories are created if needed.
         max_chapters: Optional limit for converting only the first N spine
             chapters (useful for quick tests).
+        toc_group_size: Optional grouping size for the TOC (e.g. ``100`` to
+            wrap leaf entries into groups of 100). By default the EPUB's own
+            TOC hierarchy is preserved unchanged.
 
     Returns:
         A dictionary with summary metadata: ``title``, ``chapters``,
@@ -1257,6 +1431,8 @@ def convert_epub_to_azw3(
 
         chapter_by_path = {c.path: c.index for c in chapter_sources}
         toc_entries = extract_toc(book, chapter_by_path)
+        if toc_group_size:
+            toc_entries = group_toc_entries(toc_entries, toc_group_size)
 
         # ---- CSS flows ----
         css_flows: list[bytes] = []
@@ -1324,13 +1500,6 @@ def convert_epub_to_azw3(
                 for child in list(parent):
                     if local_name(child.tag).lower() in {"script"}:
                         parent.remove(child)
-            # The source EPUB contains JSON-ish escapes such as \&lt; for <<
-            # and \&gt; for >>; clean them so the AZW3 matches the original.
-            for el in ch.body.iter():
-                if el.text:
-                    el.text = el.text.replace("\\<", "<").replace("\\>", ">")
-                if el.tail:
-                    el.tail = el.tail.replace("\\<", "<").replace("\\>", ">")
             # rewrite elements
             for el in list(ch.body.iter()):
                 tag = local_name(el.tag).lower()
@@ -1366,40 +1535,15 @@ def convert_epub_to_azw3(
                         # try without fragment / relative to unquoted name
                         el.attrib["href"] = href
 
-        # Serialize chapters into parts: body part + separate title-page part
-        # when the h1 sits at the end of the body (spoiler-safe layout).
+        # Serialize each chapter body exactly as it appears in the EPUB.
         for ch in chapter_sources:
-            children = list(ch.body)
-            nonws = [
-                i for i, child in enumerate(children)
-                if ET.tostring(child, encoding="unicode").strip()
-                or (child.tail and child.tail.strip())
-            ]
-            title_idx = None
-            if nonws:
-                last_i = nonws[-1]
-                if local_name(children[last_i].tag).lower() == "h1":
-                    if (ch.body.text and ch.body.text.strip()) or len(nonws) > 1:
-                        title_idx = last_i
-
-            def serialize_children(sel, include_text):
-                out_parts = []
-                if include_text and ch.body.text and ch.body.text.strip():
-                    out_parts.append(htmlmod.escape(ch.body.text))
-                for child in sel:
-                    out_parts.append(expand_self_closing_tags(ET.tostring(child, encoding="unicode")))
-                return "".join(out_parts).encode("utf-8")
-
-            if title_idx is not None:
-                part_list = [
-                    (False, serialize_children(children[:title_idx], True)),
-                    (True, serialize_children(children[title_idx:], False)),
-                ]
-                if not part_list[0][1]:
-                    part_list = [(False, serialize_children(children, True))]
-            else:
-                part_list = [(False, serialize_children(children, True))]
-            ch._parts = part_list  # type: ignore[attr-defined]
+            out_parts = []
+            if ch.body.text and ch.body.text.strip():
+                out_parts.append(htmlmod.escape(ch.body.text))
+            for child in list(ch.body):
+                out_parts.append(expand_self_closing_tags(ET.tostring(child, encoding="unicode")))
+            content = "".join(out_parts).encode("utf-8")
+            ch._parts = [(False, content)]  # type: ignore[attr-defined]
 
         # Locate ids inside each part.
         chapter_part_ids: list[list[dict[str, int]]] = []
@@ -1594,105 +1738,47 @@ def convert_epub_to_azw3(
             part = chapter_body_part(idx)
             return part.pre_start + (part.body_pos if part.body_pos >= 0 else 0)
 
-        n_toc = len(toc_entries)
-        chapter_rows: list[dict] = []
-        for i, te in enumerate(toc_entries):
-            idx = max(0, min(te.chapter_index, len(chapter_parts) - 1))
-            part = chapter_body_part(idx)
-            offset = chapter_body_offset(idx)
-            next_off = len(flow0)
-            for j in range(i + 1, n_toc):
-                nidx = max(0, min(toc_entries[j].chapter_index, len(chapter_parts) - 1))
-                cand = chapter_body_offset(nidx)
-                if cand > offset:
-                    next_off = cand
-                    break
-            length = max(1, next_off - offset)
-            chapter_rows.append(
-                {
-                    "offset": offset,
-                    "length": length,
-                    "label": te.label,
-                    "fid": part.chunk_sequences[0],
-                    "group": i // 100,
-                }
-            )
-
-        # Grouped TOC: 100 chapters per top-level entry ("1 - 100", ...),
-        # with chapters as depth-1 children (matching the original book).
-        num_groups = (n_toc + 99) // 100 if n_toc else 0
-        ncx_rows: list[dict] = []
-        for g in range(num_groups):
-            start_i = g * 100
-            end_i = min(start_i + 100, n_toc)
-            first = chapter_rows[start_i]
-            offset = first["offset"]
-            if g + 1 < num_groups:
-                next_off = chapter_rows[(g + 1) * 100]["offset"]
-            else:
-                next_off = len(flow0)
-            ncx_rows.append(
-                {
-                    "i": g,
-                    "offset": offset,
-                    "length": max(1, next_off - offset),
-                    "depth": 0,
-                    "label": f"{start_i + 1} - {start_i + 100}",
-                    "fid": first["fid"],
-                    "off": 0,
-                    "parent": None,
-                    "child1": num_groups + start_i,
-                    "childn": num_groups + end_i - 1,
-                }
-            )
-        for i, row in enumerate(chapter_rows):
-            ncx_rows.append(
-                {
-                    "i": num_groups + i,
-                    "offset": row["offset"],
-                    "length": row["length"],
-                    "depth": 1,
-                    "label": row["label"],
-                    "fid": row["fid"],
-                    "off": 0,
-                    "parent": row["group"],
-                    "child1": None,
-                    "childn": None,
-                }
-            )
-
-        ncx_cncx_entries = [
-            encode_vwi(len(row["label"].encode("utf-8"))) + row["label"].encode("utf-8")
-            for row in ncx_rows
-        ]
+        ncx_cncx_entries = [encode_cncx_string(te.label) for te in toc_entries]
         ncx_cncx_records, ncx_cncx_offsets = make_cncx_records(ncx_cncx_entries)
         ncx_entries: list[bytes] = []
         ncx_meta: list[dict] = []
-        for row, name_offset in zip(ncx_rows, ncx_cncx_offsets):
+        n_parts = len(chapter_parts)
+        for i, (te, name_offset) in enumerate(zip(toc_entries, ncx_cncx_offsets)):
+            idx = max(0, min(te.chapter_index, n_parts - 1))
+            part = chapter_body_part(idx)
+            offset = chapter_body_offset(idx)
+            last_idx = te.last_chapter_index if te.last_chapter_index is not None else idx
+            last_idx = max(0, min(last_idx, n_parts - 1))
+            if last_idx + 1 < n_parts:
+                next_off = chapter_body_offset(last_idx + 1)
+            else:
+                next_off = len(flow0)
+            length = max(1, next_off - offset)
             values = {
-                TAG_ENTRY_POSITION: [row["offset"]],
-                TAG_ENTRY_LENGTH: [row["length"]],
+                TAG_ENTRY_POSITION: [offset],
+                TAG_ENTRY_LENGTH: [length],
                 TAG_ENTRY_NAME_OFFSET: [name_offset],
-                TAG_ENTRY_DEPTH_LEVEL: [row["depth"]],
-                TAG_ENTRY_POS_FID: [row["fid"], row["off"]],
+                TAG_ENTRY_DEPTH_LEVEL: [te.depth],
+                TAG_ENTRY_POS_FID: [part.chunk_sequences[0], 0],
             }
-            if row["parent"] is not None:
-                values[TAG_ENTRY_PARENT] = [row["parent"]]
-            if row["child1"] is not None:
-                values[TAG_ENTRY_CHILD1] = [row["child1"]]
-                values[TAG_ENTRY_CHILDN] = [row["childn"]]
-            entry = encode_index_entry(f"{row['i']:03X}", TAGX_NCX, values)
+            if te.parent is not None:
+                values[TAG_ENTRY_PARENT] = [te.parent]
+            if te.first_child is not None:
+                values[TAG_ENTRY_CHILD1] = [te.first_child]
+                if te.last_child is not None:
+                    values[TAG_ENTRY_CHILDN] = [te.last_child]
+            entry = encode_index_entry(f"{i:03X}", TAGX_NCX, values)
             ncx_entries.append(entry)
             ncx_meta.append(
                 {
-                    "index": row["i"],
-                    "offset": row["offset"],
-                    "length": row["length"],
-                    "depth": row["depth"],
-                    "label": row["label"],
-                    "parent": row["parent"],
-                    "first_child": row["child1"],
-                    "last_child": row["childn"],
+                    "index": i,
+                    "offset": offset,
+                    "length": length,
+                    "depth": te.depth,
+                    "label": te.label,
+                    "parent": te.parent,
+                    "first_child": te.first_child,
+                    "last_child": te.last_child,
                 }
             )
 
@@ -1941,6 +2027,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("epub", help="input EPUB path")
     parser.add_argument("-o", "--output", help="output AZW3 path (default: alongside input)")
     parser.add_argument("--max-chapters", type=int, help="only convert the first N spine chapters")
+    parser.add_argument(
+        "--toc-group-size",
+        type=int,
+        default=None,
+        metavar="N",
+        help="optionally group TOC entries into ranges of N entries (e.g. 100); default preserves the EPUB TOC",
+    )
     args = parser.parse_args(argv)
 
     inp = Path(args.epub)
@@ -1949,7 +2042,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
     out = Path(args.output) if args.output else inp.with_suffix(".azw3")
     try:
-        info = convert_epub_to_azw3(inp, out, max_chapters=args.max_chapters)
+        info = convert_epub_to_azw3(
+            inp,
+            out,
+            max_chapters=args.max_chapters,
+            toc_group_size=args.toc_group_size,
+        )
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
