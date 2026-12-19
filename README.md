@@ -134,3 +134,7 @@ epub-to-azw3/
 ## Credits
 
 KF8 writer design adapted from [leotaku/mobi](https://github.com/leotaku/mobi) (MIT), with a pure-Python implementation and Kindle compatibility fixes.
+
+## License
+
+MIT — see [LICENSE](LICENSE). The original KF8 writer design attribution (leotaku/mobi, MIT) is preserved in the license notice.
