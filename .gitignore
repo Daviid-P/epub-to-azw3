@@ -15,6 +15,11 @@ dist/
 *.azw3
 *.mobi
 *.kfx
+*.kpf
+
+# Generated test fixtures / benchmark outputs
+test/books/
+test/results/artifacts/
 
 # Editors / OS
 .vscode/
