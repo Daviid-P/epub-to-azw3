@@ -135,6 +135,13 @@ epub-to-azw3/
 
 KF8 writer design adapted from [leotaku/mobi](https://github.com/leotaku/mobi) (MIT), with a pure-Python implementation and Kindle compatibility fixes.
 
+This project was made with AI: **DeepSeek V4.1 Flash 1214**.
+
 ## License
 
 MIT — see [LICENSE](LICENSE). The original KF8 writer design attribution (leotaku/mobi, MIT) is preserved in the license notice.
+
+In short: anyone can use, copy, modify, merge, publish, distribute, sublicense
+or sell this software, including in closed-source projects. The only condition
+is keeping the copyright and license notice; the software is provided “as is”,
+without warranty, and the authors are not liable for damages.
