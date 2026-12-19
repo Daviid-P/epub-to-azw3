@@ -130,6 +130,25 @@ KindleGen 2.9 outputs a joint legacy MOBI7 + KF8 `.mobi` (with source record by 
 
 \* Apples-to-oranges format comparison, not like-for-like.
 
+### Reproducing the benchmarks
+
+```bash
+# 1. Clone and enter the project; needs Python 3.10+
+python test/make_lorem_epubs.py
+
+# 2. Install the tools you want to compare (see test/README.md for paths/options)
+#    - Calibre 9.21.0+ (ebook-convert)
+#    - optional reference tools: KindleGen 2.9, Kindle Previewer 4 CLI
+
+# 3. Run the like-for-like AZW3 benchmark (ours vs Calibre)
+python test/benchmark.py
+
+# 4. Optional: add reference-only MOBI/KPF rows
+python test/benchmark.py --tools ours,calibre,kindlegen,kindlepreviewer --timeout 1800
+```
+
+`benchmark.py` auto-detects common install paths, records the CPU/RAM/OS/Python and tool versions into `test/results/results.md` and `results.json`, and accepts `--calibre`, `--kindlegen`, `--kindlepreviewer` overrides if your paths differ. Run tools sequentially on an otherwise idle machine; exact times will vary by hardware, especially for the Windows `.exe` tools when invoked through WSL2. The generated EPUB fixtures are deterministic, so output sizes should match closely for the same tool versions. Full step-by-step instructions and options are in [`test/README.md`](test/README.md).
+
 ## How it works (short version)
 
 1. Parses the EPUB container, OPF metadata, manifest, spine and NCX/nav TOC hierarchy.
